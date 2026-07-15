@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>SOL Signal · 15m</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Archivo:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --ink:#0b0e1a;          /* deep ink navy */
+    --panel:#111527;
+    --line:#232a45;
+    --amber:#e8b23e;        /* phosphor readout */
+    --amber-dim:#8a7440;
+    --text:#d8dcea;
+    --muted:#6b7391;
+    --long:#3ddc84;
+    --short:#ff5d5d;
+    --wait:#e8b23e;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{background:var(--ink);color:var(--text);
+    font-family:'IBM Plex Mono',monospace;font-size:15px;
+    -webkit-text-size-adjust:100%;}
+  body{max-width:520px;margin:0 auto;padding:14px 16px calc(20px + env(safe-area-inset-bottom));}
+
+  header{display:flex;justify-content:space-between;align-items:baseline;
+    border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:14px;}
+  .pair{font-family:'Archivo',sans-serif;font-weight:700;font-size:18px;letter-spacing:.04em;}
+  .pair small{color:var(--amber);font-family:'IBM Plex Mono',monospace;font-weight:500;font-size:12px;margin-left:6px;}
+  #price{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;}
+
+  /* verdict — the one loud element */
+  .verdict{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+    padding:22px 18px;text-align:center;margin-bottom:14px;position:relative;overflow:hidden;}
+  .verdict::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--vcol,var(--wait));}
+  #signal{font-family:'Archivo',sans-serif;font-weight:700;font-size:44px;letter-spacing:.02em;
+    color:var(--vcol,var(--wait));line-height:1.05;}
+  #signal-sub{color:var(--muted);font-size:13px;margin-top:8px;line-height:1.5;}
+  .levels{display:flex;justify-content:center;gap:22px;margin-top:14px;font-variant-numeric:tabular-nums;}
+  .levels div{font-size:13px;color:var(--muted);}
+  .levels b{display:block;font-size:16px;color:var(--text);font-weight:600;margin-top:2px;}
+  .levels .stop b{color:var(--short);}
+
+  canvas{width:100%;height:120px;display:block;margin:2px 0 14px;}
+
+  .rows{border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:14px;}
+  .row{display:flex;justify-content:space-between;align-items:center;
+    padding:11px 14px;border-bottom:1px solid var(--line);font-size:13.5px;}
+  .row:last-child{border-bottom:none;}
+  .row .k{color:var(--muted);}
+  .row .v{font-weight:600;font-variant-numeric:tabular-nums;}
+  .up{color:var(--long)} .dn{color:var(--short)} .nt{color:var(--amber)}
+
+  footer{color:var(--muted);font-size:11.5px;line-height:1.6;}
+  #status{color:var(--amber-dim);margin-bottom:6px;}
+  a{color:var(--amber);}
+  @media (prefers-reduced-motion:no-preference){
+    #signal{transition:color .3s ease}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="pair">SOL/USD<small>15m · bot logic</small></div>
+  <div id="price">—</div>
+</header>
+
+<div class="verdict" id="verdict">
+  <div id="signal">LOADING</div>
+  <div id="signal-sub">Fetching candles…</div>
+  <div class="levels" id="levels" style="display:none">
+    <div>entry (mkt)<b id="lv-entry">—</b></div>
+    <div class="stop">stop 2×ATR<b id="lv-stop">—</b></div>
+    <div>risk if stopped<b id="lv-risk">—</b></div>
+  </div>
+</div>
+
+<canvas id="chart" width="960" height="240"></canvas>
+
+<div class="rows">
+  <div class="row"><span class="k">Trend (EMA12 vs EMA48)</span><span class="v" id="r-trend">—</span></div>
+  <div class="row"><span class="k">Last crossover</span><span class="v" id="r-cross">—</span></div>
+  <div class="row"><span class="k">RSI 14</span><span class="v" id="r-rsi">—</span></div>
+  <div class="row"><span class="k">ATR 14 (volatility)</span><span class="v" id="r-atr">—</span></div>
+</div>
+
+<footer>
+  <div id="status">—</div>
+  Same EMA-cross strategy as your Drift bot, on 15-minute candles. A fresh signal
+  appears only on the bar where the crossover happens — most of the time the honest
+  answer is WAIT. This is the strategy's opinion, not financial advice.
+</footer>
+
+<script>
+const $=id=>document.getElementById(id);
+const fmt=(n,d=2)=>n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+
+// ---------- data (two public sources, no keys) ----------
+const SOURCES=[
+  {name:'Binance public data',
+   url:'https://data-api.binance.vision/api/v3/klines?symbol=SOLUSDT&interval=15m&limit=200',
+   parse:j=>j.map(k=>({t:+k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4]}))},
+  {name:'OKX public data',
+   url:'https://www.okx.com/api/v5/market/candles?instId=SOL-USDT&bar=15m&limit=200',
+   parse:j=>j.data.map(k=>({t:+k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4]})).reverse()},
+  {name:'Coinbase public data',
+   url:'https://api.exchange.coinbase.com/products/SOL-USD/candles?granularity=900',
+   parse:j=>j.map(k=>({t:k[0]*1000,l:+k[1],h:+k[2],o:+k[3],c:+k[4]})).reverse()},
+  {name:'Kraken public data',
+   url:'https://api.kraken.com/0/public/OHLC?pair=SOLUSD&interval=15',
+   parse:j=>{const key=Object.keys(j.result).find(k=>k!=='last');
+     return j.result[key].map(k=>({t:k[0]*1000,o:+k[1],h:+k[2],l:+k[3],c:+k[4]}));}},
+];
+async function getCandles(){
+  let lastErr;
+  for(const s of SOURCES){
+    try{
+      const r=await fetch(s.url);
+      if(!r.ok)throw new Error(s.name+' HTTP '+r.status);
+      const bars=s.parse(await r.json());
+      if(bars.length<60)throw new Error(s.name+' too few bars');
+      return{src:s.name,bars};
+    }catch(e){lastErr=e;}
+  }
+  throw lastErr;
+}
+
+// ---------- indicators (identical math to the bot) ----------
+function ema(v,p){const k=2/(p+1);const o=[v[0]];for(let i=1;i<v.length;i++)o.push(v[i]*k+o[i-1]*(1-k));return o;}
+function rsi(v,p=14){if(v.length<p+1)return 50;let g=0,l=0;
+  for(let i=v.length-p;i<v.length;i++){const d=v[i]-v[i-1];if(d>0)g+=d;else l-=d;}
+  if(l===0)return 100;return 100-100/(1+(g/p)/(l/p));}
+function atr(b,p=14){if(b.length<p+1)return 0;let s=0;
+  for(let i=b.length-p;i<b.length;i++){const c=b[i],pr=b[i-1];
+    s+=Math.max(c.h-c.l,Math.abs(c.h-pr.c),Math.abs(c.l-pr.c));}return s/p;}
+
+// ---------- signal logic ----------
+function evaluate(bars){
+  const closes=bars.map(b=>b.c), price=closes.at(-1);
+  const f=ema(closes,12), s=ema(closes,48);
+  const r=rsi(closes,14), a=atr(bars,14);
+  // find most recent crossover
+  let crossIdx=-1, crossDir=null;
+  for(let i=closes.length-1;i>0;i--){
+    if(f[i-1]<=s[i-1]&&f[i]>s[i]){crossIdx=i;crossDir='up';break;}
+    if(f[i-1]>=s[i-1]&&f[i]<s[i]){crossIdx=i;crossDir='down';break;}
+  }
+  const barsAgo=crossIdx<0?Infinity:closes.length-1-crossIdx;
+  const trendUp=f.at(-1)>s.at(-1);
+  const fresh=barsAgo<=2;
+  let verdict='WAIT',sub='',col='var(--wait)',stop=null;
+  if(fresh&&crossDir==='up'&&r<72){
+    verdict='LONG';col='var(--long)';stop=price-2*a;
+    sub=`Fresh EMA cross up ${barsAgo===0?'this bar':barsAgo+' bar(s) ago'} · RSI ${r.toFixed(0)} OK`;
+  }else if(fresh&&crossDir==='down'&&r>28){
+    verdict='SHORT';col='var(--short)';stop=price+2*a;
+    sub=`Fresh EMA cross down ${barsAgo===0?'this bar':barsAgo+' bar(s) ago'} · RSI ${r.toFixed(0)} OK`;
+  }else if(fresh){
+    sub=`Fresh cross ${crossDir} but RSI ${r.toFixed(0)} blocks entry (filter)`;
+  }else{
+    sub=trendUp
+      ?`Uptrend, but entry was ${barsAgo} bars ago — chasing late entries is how accounts bleed`
+      :`Downtrend, but entry was ${barsAgo} bars ago — no fresh signal, no trade`;
+  }
+  return{verdict,sub,col,stop,price,f,s,r,a,trendUp,crossDir,barsAgo,closes};
+}
+
+// ---------- chart ----------
+function draw(e){
+  const c=$('chart'),x=c.getContext('2d');
+  x.clearRect(0,0,c.width,c.height);
+  const n=Math.min(120,e.closes.length);
+  const cl=e.closes.slice(-n),fa=e.f.slice(-n),sl=e.s.slice(-n);
+  const lo=Math.min(...cl,...fa,...sl),hi=Math.max(...cl,...fa,...sl),pad=(hi-lo)*.08||1;
+  const X=i=>i/(n-1)*c.width, Y=v=>c.height-((v-lo+pad)/(hi-lo+2*pad))*c.height;
+  const line=(arr,col,w)=>{x.beginPath();arr.forEach((v,i)=>i?x.lineTo(X(i),Y(v)):x.moveTo(X(i),Y(v)));
+    x.strokeStyle=col;x.lineWidth=w;x.stroke();};
+  line(cl,'#3a4266',2); line(sl,'#8a7440',2); line(fa,'#e8b23e',2);
+}
+
+// ---------- render ----------
+let timer=60;
+async function refresh(){
+  try{
+    const{src,bars}=await getCandles();
+    const e=evaluate(bars);
+    document.documentElement.style.setProperty('--vcol',e.col);
+    $('price').textContent='$'+fmt(e.price);
+    $('signal').textContent=e.verdict; $('signal').style.color=e.col;
+    $('signal-sub').textContent=e.sub;
+    if(e.stop){
+      $('levels').style.display='flex';
+      $('lv-entry').textContent='$'+fmt(e.price);
+      $('lv-stop').textContent='$'+fmt(e.stop);
+      $('lv-risk').textContent=fmt(Math.abs(e.price-e.stop)/e.price*100,1)+'%';
+    }else $('levels').style.display='none';
+    $('r-trend').innerHTML=e.trendUp?'<span class="up">UP · fast above slow</span>':'<span class="dn">DOWN · fast below slow</span>';
+    $('r-cross').innerHTML=e.barsAgo===Infinity?'—':`${e.crossDir==='up'?'<span class="up">↑ up</span>':'<span class="dn">↓ down</span>'} · ${e.barsAgo} bars ago`;
+    $('r-rsi').innerHTML=`<span class="${e.r>72?'dn':e.r<28?'up':'nt'}">${e.r.toFixed(0)}</span>`;
+    $('r-atr').textContent='$'+fmt(e.a)+' ('+fmt(e.a/e.price*100,2)+'%)';
+    draw(e);
+    $('status').textContent=`Source: ${src} · updated ${new Date().toLocaleTimeString()} · auto-refresh 60s`;
+  }catch(err){
+    $('signal').textContent='OFFLINE';$('signal').style.color='var(--muted)';
+    $('signal-sub').textContent='No price source reachable. If you are viewing this inside the Claude app preview, that sandbox blocks external sites — open this file in Safari or Chrome instead.';
+  }
+}
+refresh(); setInterval(refresh,60000);
+</script>
+</body>
+</html>
